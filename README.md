@@ -46,6 +46,7 @@ nodes:
     outputs:
       - follower_position_left
       - follower_position_right
+      - error_mask
       - metadata
 
   - id: follower-right
@@ -111,8 +112,28 @@ To tune, start with `--beta 0` and lower `--min-cutoff` until jitter at rest is 
 | `metadata`                | `string` (JSON)                         | KER device metadata such as `hw`, `fw` and `updated`. Sent only once on startup.                  |
 | `follower_position_right` | `struct<qpos: list<float32>>`           | Target positions for the right follower arm: 7 joints and 1 gripper (8 values) in radians.       |
 | `follower_position_left`  | `struct<qpos: list<float32>>`           | Target positions for the left follower arm: 7 joints and 1 gripper (8 values) in radians.        |
+| `error_mask`              | `uint16`                                | Encoder error flags, sent with each pair of follower positions. See below.                        |
 
-Each output has a `timestamp` metadata in nanoseconds.
+Each output has a `timestamp` metadata in nanoseconds. `follower_position_*` and `error_mask` sent for the same packet share the same `timestamp`.
+
+### Encoder errors
+
+Bit `i` of `error_mask` is set when the encoder of channel `i + 1` is not answering. The value of that joint in `follower_position_*` is not a live reading. Firmware that includes [enactic/openarm_ker_firmware#10](https://github.com/enactic/openarm_ker_firmware/pull/10) holds the joint at the last angle it sent.
+
+| Bits   | Channels                                         |
+| ------ | ------------------------------------------------ |
+| 0-6    | `right_joint1` - `right_joint7` (ch1 - ch7)      |
+| 7      | `right_gripper` (ch8)                            |
+| 8-14   | `left_joint1` - `left_joint7` (ch9 - ch15)       |
+| 15     | `left_gripper` (ch16)                            |
+
+The encoders answer in a chain from ch1 to ch16, so one that stops answering (for example, because of a loose cable) also silences the ones after it. The bad cable is at the first channel in error or before it. The node prints a warning with the channel names when channels go into error and when they answer again.
+
+Firmware 2.0.0 sends a list of booleans instead of a mask. The node converts it, so `error_mask` has the same format. An encoder that stops answering is reported only by firmware that includes [enactic/openarm_ker_firmware#10](https://github.com/enactic/openarm_ker_firmware/pull/10).
+
+### Stream stops
+
+The firmware stops streaming when it detects a jump of a joint, for example when a joint was moved while its encoder was not answering. The node then outputs nothing and the follower keeps its last pose. When no packet arrives for 0.2 s while the USB link is up, the node prints a warning. A lost USB link is reported by openarm-ker instead. Fix the cause shown on the KER screen and press START on the device. The node continues when packets arrive again.
 
 ---
 
