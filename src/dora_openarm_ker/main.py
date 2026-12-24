@@ -220,6 +220,135 @@ class KerPoseProcessor:
 
 
 # ==============================================================================
+# Encoder & Stream Health
+# ==============================================================================
+# Channel order of "angles" and "error_mask". The encoders answer in a chain in
+# this order (ch1 -> ch16), each one after the previous one, so an encoder that
+# stops answering also silences every encoder after it.
+CHANNEL_NAMES = [
+    *(f"right_joint{i}" for i in range(1, 8)),
+    "right_gripper",
+    *(f"left_joint{i}" for i in range(1, 8)),
+    "left_gripper",
+]
+
+
+def error_mask_of(data: dict) -> int | None:
+    """Return the per-channel encoder error flags as a 16-bit mask.
+
+    Firmware 2.1.0 and later send "error_mask" (bit i is channel i + 1).
+    Firmware 2.0.0 sends "errors", a list of booleans. Returns None if the
+    frame has neither.
+    """
+    mask = data.get("error_mask")
+    if mask is not None:
+        return int(mask) & 0xFFFF
+    errors = data.get("errors")
+    if errors is None:
+        return None
+    mask = 0
+    for i, error in enumerate(errors[: len(CHANNEL_NAMES)]):
+        if error:
+            mask |= 1 << i
+    return mask
+
+
+def _channels(mask: int) -> list[int]:
+    return [i for i in range(len(CHANNEL_NAMES)) if mask >> i & 1]
+
+
+def _describe(channels: list[int]) -> str:
+    return ", ".join(f"{CHANNEL_NAMES[i]} (ch{i + 1})" for i in channels)
+
+
+class EncoderErrorMonitor:
+    """Report changes of the encoder error mask without flooding the log."""
+
+    def __init__(self):
+        """Start with no channel in error."""
+        self.mask = 0
+        self.since = {}
+
+    def update(self, mask: int, now: float) -> list[str]:
+        """Take the mask of one frame at host time now (seconds).
+
+        Returns the messages to print: one when channels go into error and one
+        when channels recover. Nothing while the mask stays the same.
+        """
+        messages = []
+        added = mask & ~self.mask
+        cleared = self.mask & ~mask
+
+        if cleared:
+            back = ", ".join(
+                f"{CHANNEL_NAMES[i]} (ch{i + 1}) after {now - self.since.pop(i):.2f}s"
+                for i in _channels(cleared)
+            )
+            messages.append(f"[KER Encoder] Answering again: {back}")
+
+        if added:
+            for i in _channels(added):
+                self.since[i] = now
+            first = _channels(mask)[0]
+            messages.append(
+                f"[KER Encoder] No answer from: {_describe(_channels(added))}. "
+                "Their values are not live readings. Check the cables "
+                f"up to ch{first + 1}: the encoders answer in a chain from ch1 "
+                "to ch16, so one that stops answering silences the ones after it."
+            )
+
+        self.mask = mask
+        return messages
+
+
+# How long without a frame before the stream is reported as stopped. The device
+# streams at about 1 kHz, so this is far above normal USB batching.
+STREAM_TIMEOUT_S = 0.2
+
+
+class StreamWatchdog:
+    """Report when KER stops sending frames and when it starts again.
+
+    The firmware stops streaming by itself when it detects a jump, including a
+    joint that was moved while its encoder was not answering. The node then
+    receives nothing and the follower keeps its last pose, so say so.
+    Call idle() only while the USB link is up: KERStream reports a lost link
+    itself.
+    """
+
+    def __init__(self, timeout: float = STREAM_TIMEOUT_S):
+        """Initialize the watchdog with the timeout in seconds."""
+        self.timeout = timeout
+        self.last_frame = None
+        self.stalled_since = None
+
+    def frame(self, now: float) -> str | None:
+        """Record a frame received at host time now (seconds)."""
+        message = None
+        if self.stalled_since is not None:
+            message = (
+                "[KER Stream] Frames are arriving again after "
+                f"{now - self.stalled_since:.1f}s"
+            )
+            self.stalled_since = None
+        self.last_frame = now
+        return message
+
+    def idle(self, now: float) -> str | None:
+        """Record that no frame was available at host time now (seconds)."""
+        if self.last_frame is None or self.stalled_since is not None:
+            return None
+        if now - self.last_frame < self.timeout:
+            return None
+        self.stalled_since = self.last_frame
+        return (
+            f"[KER Stream] No frame for {now - self.last_frame:.1f}s. The follower holds "
+            "its last pose. Check the KER screen: if it shows JUMP STOP or "
+            "RECONNECT STOP, fix the cause and press START on the device."
+        )
+
+
+# ==============================================================================
 # Main Node App
 # ==============================================================================
 ONE_EURO_DEFAULTS = {"min_cutoff": 5.0, "beta": 5.0, "d_cutoff": 5.0}
@@ -299,6 +428,8 @@ def main():
     )
     clock = DeviceClock()
     processor = KerPoseProcessor(use_hampel=args.hampel, one_euro=one_euro)
+    encoder_monitor = EncoderErrorMonitor()
+    watchdog = StreamWatchdog()
 
     print("KER Leader Node Running successfully.\n")
     ### send metadata
@@ -321,8 +452,25 @@ def main():
                 continue
 
             data = stream.recv()
+            now = time.monotonic()
             if data is None:
+                # While the USB link is down, KERStream reports it and
+                # reconnects by itself; the watchdog's hint would point at the
+                # wrong cause.
+                if stream.is_link_up():
+                    message = watchdog.idle(now)
+                    if message:
+                        print(message)
                 continue
+
+            message = watchdog.frame(now)
+            if message:
+                print(message)
+
+            error_mask = error_mask_of(data)
+            if error_mask is not None:
+                for message in encoder_monitor.update(error_mask, now):
+                    print(message)
 
             t = None
             if one_euro is not None and "timestamp" in data:
@@ -345,6 +493,10 @@ def main():
                 build_qpos_output(np.array(pos_left, dtype=np.float32)),
                 ts,
             )
+            if error_mask is not None:
+                node.send_output(
+                    "error_mask", pa.array([error_mask], type=pa.uint16()), ts
+                )
 
             # enc_val = data["encoder_value"]
             # enc_btn = data["encoder_button"]

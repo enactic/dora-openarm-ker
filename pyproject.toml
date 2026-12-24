@@ -26,7 +26,7 @@ dependencies = [
   "numpy>=2.4.4",
   "pyarrow>=23.0.1",
   "scipy>=1.17.1",
-  "openarm-ker",
+  "openarm-ker>=0.3.0",
 ]
 
 
